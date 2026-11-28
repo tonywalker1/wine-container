@@ -30,9 +30,12 @@ IMAGE_NAME="wine_container"
 HOME_VOLUME="wine_volume"
 COMMAND_LINE="/bin/bash"
 
+# Primary key of "WineHQ packages <wine-devel@winehq.org>", checked before the key is trusted
+WINEHQ_KEY_FINGERPRINT="D43F640145369C51D786DDEA76F1A20FF987672F"
+
 display_help_footer() {
     echo ""
-    echo "For more information, see: https://github.com/user/wine-container"
+    echo "For more information, see: https://github.com/tonywalker1/wine-container"
 }
 
 set_volume_permissions() {
