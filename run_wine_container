@@ -34,7 +34,14 @@ source "$LIB_PATH" || {
     echo "Error: Failed to load $LIB_PATH" >&2
     exit 1
 }
-BASE_IMAGE="${BASE_IMAGE}:${DEBIAN_VERSION}"
+
+# Other globals
+CONTAINER_HOME="/home/wine"
+WITH_X11=false
+WITH_AUDIO=true
+NETWORK=""
+EXTRA_MOUNTS=()
+COMMAND=()
 
 #
 # Helper functions
@@ -42,13 +49,22 @@ BASE_IMAGE="${BASE_IMAGE}:${DEBIAN_VERSION}"
 display_help() {
     echo "Run a Wine or Codeweaver Crossover OCI container."
     echo ""
-    echo "Usage: run_wine_container [options]"
+    echo "Usage: run_wine_container [options] [-- command [args...]]"
     echo ""
     echo "Options:"
-    echo "  -d, --dir     Volume to contain the home directory. [default: $HOME_VOLUME]"
-    echo "  -h, --help    Display this message."
-    echo "  -n, --name    Image name. [default: $IMAGE_NAME]"
-    echo "  -r, --run     Command to run. [default: $COMMAND_LINE]"
+    echo "  -d, --dir         Volume name, or absolute path of a host directory, mounted as the home"
+    echo "                    directory ($CONTAINER_HOME). [default: $HOME_VOLUME]"
+    echo "  -m, --mount       Extra bind mount HOST_PATH:CONTAINER_PATH[:OPTIONS]; repeatable."
+    echo "                    Example: -m \"\$HOME/Downloads/installers:/mnt/installers:ro\""
+    echo "  -n, --name        Image name. [default: $IMAGE_NAME]"
+    echo "  -r, --run         Command to run, split on whitespace. [default: $COMMAND_LINE]"
+    echo "                    For arguments containing spaces, give the command after -- instead."
+    echo "  -x, --x11         Also share the X11 socket and DISPLAY. Off by default; see README."
+    echo "      --no-audio    Do not share the PulseAudio socket."
+    echo "      --network     Podman network mode. [default: podman's, which is pasta for rootless]"
+    echo "                    Example: --network pasta:--map-guest-addr,none hides the host's services."
+    echo "      --no-network  Run without network access; the same as --network none."
+    echo "  -h, --help        Display this message."
     display_help_footer
 }
 
@@ -63,6 +79,13 @@ check_dependencies() {
     fi
 }
 
+require_argument() {
+    if [ -z "${2:-}" ] || [[ "${2:-}" =~ ^- ]]; then
+        echo "Error: $1 requires an argument" >&2
+        exit 1
+    fi
+}
+
 #
 # Check dependencies and handle the command line
 #
@@ -70,32 +93,50 @@ check_dependencies
 while [ $# -gt 0 ]; do
     case $1 in
     -d | --dir)
-        if [ -z "${2:-}" ] || [[ "${2:-}" =~ ^- ]]; then
-            echo "Error: --dir requires a volume name argument" >&2
-            exit 1
-        fi
+        require_argument "$1" "${2:-}"
         HOME_VOLUME="$2"
         shift 2
+        ;;
+    -m | --mount)
+        require_argument "$1" "${2:-}"
+        EXTRA_MOUNTS+=("$2")
+        shift 2
+        ;;
+    -n | --name)
+        require_argument "$1" "${2:-}"
+        IMAGE_NAME="$2"
+        shift 2
+        ;;
+    -r | --run)
+        require_argument "$1" "${2:-}"
+        COMMAND_LINE="$2"
+        shift 2
+        ;;
+    -x | --x11)
+        WITH_X11=true
+        shift
+        ;;
+    --no-audio)
+        WITH_AUDIO=false
+        shift
+        ;;
+    --network)
+        require_argument "$1" "${2:-}"
+        NETWORK="$2"
+        shift 2
+        ;;
+    --no-network)
+        NETWORK="none"
+        shift
         ;;
     -h | --help)
         display_help
         exit 0
         ;;
-    -n | --name)
-        if [ -z "${2:-}" ] || [[ "${2:-}" =~ ^- ]]; then
-            echo "Error: --name requires an image name argument" >&2
-            exit 1
-        fi
-        IMAGE_NAME="$2"
-        shift 2
-        ;;
-    -r | --run)
-        if [ -z "${2:-}" ] || [[ "${2:-}" =~ ^- ]]; then
-            echo "Error: --run requires a command argument" >&2
-            exit 1
-        fi
-        COMMAND_LINE="$2"
-        shift 2
+    --)
+        shift
+        COMMAND=("$@")
+        break
         ;;
     *)
         echo "Warning: Unknown argument '$1' ignored" >&2
@@ -103,6 +144,10 @@ while [ $# -gt 0 ]; do
         ;;
     esac
 done
+
+if [ ${#COMMAND[@]} -eq 0 ]; then
+    read -ra COMMAND <<<"$COMMAND_LINE"
+fi
 
 if ! podman image exists "$IMAGE_NAME"; then
     echo "Error: Container image '$IMAGE_NAME' not found." >&2
@@ -113,100 +158,123 @@ fi
 #
 # Setup the environment
 #
-ensure_volume_exists "$HOME_VOLUME"
-
 LOCAL_UID=$(id -u)
-DISPLAY_MOUNTS=""
-ENV_VARS=""
+RUNTIME_DIR="/run/user/$LOCAL_UID"
+PODMAN_OPTS=()
 
-# Wayland or X11
-if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -S "/run/user/$LOCAL_UID/${WAYLAND_DISPLAY:-}" ]; then
-    echo "Using Wayland display server"
-    DISPLAY_MOUNTS="$DISPLAY_MOUNTS --volume /run/user/$LOCAL_UID/$WAYLAND_DISPLAY:/run/user/$LOCAL_UID/$WAYLAND_DISPLAY"
-    ENV_VARS="$ENV_VARS --env WAYLAND_DISPLAY=$WAYLAND_DISPLAY"
-    ENV_VARS="$ENV_VARS --env XDG_SESSION_TYPE=wayland"
-    ENV_VARS="$ENV_VARS --env QT_QPA_PLATFORM=wayland"
-    ENV_VARS="$ENV_VARS --env GDK_BACKEND=wayland"
-    # For X11 compatibility
-    if [ -n "${DISPLAY:-}" ]; then
-        ENV_VARS="$ENV_VARS --env DISPLAY=$DISPLAY"
-        DISPLAY_MOUNTS="$DISPLAY_MOUNTS --volume /tmp/.X11-unix:/tmp/.X11-unix"
+# Home directory: a named volume, or a host directory when given as an absolute path
+if [[ "$HOME_VOLUME" == /* ]]; then
+    if [ ! -d "$HOME_VOLUME" ]; then
+        echo "Error: Home directory '$HOME_VOLUME' does not exist" >&2
+        exit 1
     fi
-elif [ -n "${DISPLAY:-}" ] && [ -d "/tmp/.X11-unix" ]; then
-    echo "Using X11 display server"
-    DISPLAY_MOUNTS="$DISPLAY_MOUNTS --volume /tmp/.X11-unix:/tmp/.X11-unix"
-    ENV_VARS="$ENV_VARS --env DISPLAY=$DISPLAY"
-    ENV_VARS="$ENV_VARS --env XDG_SESSION_TYPE=x11"
+    PODMAN_OPTS+=(--mount "type=bind,source=$HOME_VOLUME,target=$CONTAINER_HOME")
+else
+    ensure_volume_exists "$HOME_VOLUME"
+    PODMAN_OPTS+=(--mount "type=volume,source=$HOME_VOLUME,target=$CONTAINER_HOME")
+fi
+for mount in "${EXTRA_MOUNTS[@]}"; do
+    PODMAN_OPTS+=(--volume "$mount")
+done
+
+# Run as the invoking user, mapped to the same UID inside the container, with no capabilities and no way to gain any.
+# Rootless podman does not apply AppArmor, so these flags are not redundant with a host LSM.
+PODMAN_OPTS+=(
+    --userns=keep-id
+    --cap-drop=all
+    --security-opt=no-new-privileges
+    --env "HOME=$CONTAINER_HOME"
+)
+
+# A private runtime directory: only the sockets named below are placed in it. Never mount the host's runtime directory
+# whole; it holds the session bus, keyring, and SSH and GPG agents.
+PODMAN_OPTS+=(
+    --mount "type=tmpfs,destination=$RUNTIME_DIR,tmpfs-mode=0700,chown=true"
+    --env "XDG_RUNTIME_DIR=$RUNTIME_DIR"
+)
+
+# Display: Wayland only, unless X11 is requested. The X11 socket is not shared by default because any X11 client can
+# read the keyboard and screen of every other client on the same server.
+GUI=false
+if [ -n "${WAYLAND_DISPLAY:-}" ] && [ -S "$RUNTIME_DIR/$WAYLAND_DISPLAY" ]; then
+    echo "Using Wayland display server"
+    PODMAN_OPTS+=(
+        --volume "$RUNTIME_DIR/$WAYLAND_DISPLAY:$RUNTIME_DIR/$WAYLAND_DISPLAY"
+        --env "WAYLAND_DISPLAY=$WAYLAND_DISPLAY"
+        --env XDG_SESSION_TYPE=wayland
+    )
+    GUI=true
+fi
+if [ "$WITH_X11" = true ]; then
+    if [ -n "${DISPLAY:-}" ] && [ -d /tmp/.X11-unix ]; then
+        echo "Using X11 display server"
+        PODMAN_OPTS+=(
+            --volume /tmp/.X11-unix:/tmp/.X11-unix:ro
+            --env "DISPLAY=$DISPLAY"
+        )
+        if [ -n "${XAUTHORITY:-}" ] && [ -f "$XAUTHORITY" ]; then
+            PODMAN_OPTS+=(
+                --volume "$XAUTHORITY:/tmp/.Xauthority:ro"
+                --env XAUTHORITY=/tmp/.Xauthority
+            )
+        fi
+        GUI=true
+    else
+        echo "Warning: --x11 given, but no X11 display found" >&2
+    fi
+fi
+if [ "$GUI" = true ]; then
+    if [ -d /dev/dri ]; then
+        PODMAN_OPTS+=(--device /dev/dri)
+    fi
+    PODMAN_OPTS+=(--shm-size=1g)
 else
     echo "Warning: No display server detected"
 fi
 
-# Pipewire or PulseAudio
-AUDIO_MOUNTS=""
-if [ -S "/run/user/$LOCAL_UID/pipewire-0" ]; then
-    echo "Using PipeWire audio"
-    AUDIO_MOUNTS="$AUDIO_MOUNTS --volume /run/user/$LOCAL_UID/pipewire-0:/run/user/$LOCAL_UID/pipewire-0"
-    ENV_VARS="$ENV_VARS --env PIPEWIRE_RUNTIME_DIR=/run/user/$LOCAL_UID"
-elif [ -S "/run/user/$LOCAL_UID/pulse/native" ]; then
-    echo "Using PulseAudio"
-    AUDIO_MOUNTS="$AUDIO_MOUNTS --volume /run/user/$LOCAL_UID/pulse:/run/user/$LOCAL_UID/pulse"
-    ENV_VARS="$ENV_VARS --env PULSE_RUNTIME_PATH=/run/user/$LOCAL_UID/pulse"
-    ENV_VARS="$ENV_VARS --env PULSE_SERVER=unix:/run/user/$LOCAL_UID/pulse/native"
-else
-    echo "Warning: No audio system detected"
-fi
-
-# DBus
-DBUS_MOUNTS=""
-if [ -S "/run/user/$LOCAL_UID/bus" ]; then
-    DBUS_MOUNTS="--volume /run/user/$LOCAL_UID/bus:/run/user/$LOCAL_UID/bus"
-    ENV_VARS="$ENV_VARS --env DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/$LOCAL_UID/bus"
-fi
-
-# SELinux
-SECURITY_OPTS=""
-if command -v getenforce >/dev/null 2>&1 && [ "$(getenforce 2>/dev/null)" = 'Enforcing' ]; then
-    echo "SELinux enforcing detected"
-    SECURITY_OPTS="--security-opt label=type:container_runtime_t"
-elif command -v getenforce >/dev/null 2>&1 && [ "$(getenforce 2>/dev/null)" = 'Permissive' ]; then
-    echo "SELinux permissive mode detected"
-    SECURITY_OPTS="--security-opt label=type:container_runtime_t"
-else
-    echo "SELinux not enforcing or not present"
-fi
-
-# Extra GUI options
-GUI_OPTS=""
-if [ -n "$DISPLAY_MOUNTS" ] || [ -n "${WAYLAND_DISPLAY:-}" ]; then
-    echo "GUI mode detected, adding graphics capabilities"
-    GUI_OPTS="--cap-add SYS_PTRACE"
-
-    if [ -d "/dev/dri" ]; then
-        GUI_OPTS="$GUI_OPTS --device /dev/dri"
+# Audio: the PulseAudio protocol socket only (served by pipewire-pulse on PipeWire systems). PipeWire's native socket
+# is not shared; it exposes every node, including microphones and screen-capture streams.
+if [ "$WITH_AUDIO" = true ]; then
+    if [ -S "$RUNTIME_DIR/pulse/native" ]; then
+        echo "Using PulseAudio"
+        PODMAN_OPTS+=(
+            --volume "$RUNTIME_DIR/pulse/native:$RUNTIME_DIR/pulse/native"
+            --env "PULSE_SERVER=unix:$RUNTIME_DIR/pulse/native"
+        )
+    else
+        echo "Warning: No PulseAudio socket found; running without audio"
     fi
+fi
 
-    GUI_OPTS="$GUI_OPTS --shm-size=1g"
+if [ -n "$NETWORK" ]; then
+    PODMAN_OPTS+=(--network "$NETWORK")
+fi
+
+# SELinux: the container_t policy forbids connecting to the Wayland and PulseAudio sockets, so SELinux separation is
+# turned off for this container. The namespaces, dropped capabilities, no-new-privileges and seccomp still apply.
+if command -v getenforce >/dev/null 2>&1; then
+    case "$(getenforce 2>/dev/null)" in
+    Enforcing | Permissive)
+        echo "Warning: SELinux detected; disabling SELinux separation for this container (see README)" >&2
+        PODMAN_OPTS+=(--security-opt label=disable)
+        ;;
+    esac
+fi
+
+# Allocate a terminal only when there is one, so the script also works from a desktop launcher
+if [ -t 0 ] && [ -t 1 ]; then
+    PODMAN_OPTS+=(--interactive --tty)
 fi
 
 #
 # Run the container
 #
-echo "DEBUG: $DISPLAY_MOUNTS"
 echo "Starting container $IMAGE_NAME..."
 podman run \
-    --mount "type=volume,source=$HOME_VOLUME,target=/root" \
-    --volume /etc/localtime:/etc/localtime:ro \
-    $DISPLAY_MOUNTS \
-    $AUDIO_MOUNTS \
-    $DBUS_MOUNTS \
-    $ENV_VARS \
-    --env XDG_RUNTIME_DIR="/run/user/$LOCAL_UID" \
-    --env HOME="/root" \
-    $SECURITY_OPTS \
-    $GUI_OPTS \
     --rm \
-    -ti \
+    --tz=local \
+    "${PODMAN_OPTS[@]}" \
     "$IMAGE_NAME" \
-    "$COMMAND_LINE"
+    "${COMMAND[@]}"
 
 echo "Container $IMAGE_NAME finished successfully."
