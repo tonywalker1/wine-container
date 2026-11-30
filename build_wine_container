@@ -1,8 +1,8 @@
-#!/usr/bin/bash
+#!/usr/bin/env bash
 #
 # MIT License
 #
-# Copyright (c) 2021-2025 Tony Walker
+# Copyright (c) 2021-2026 Tony Walker
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
@@ -26,21 +26,30 @@
 set -euo pipefail
 
 #
-# Load globals and shared functions
+# Load globals and shared functions; readlink -f so that a symlink to this script (in ~/.local/bin) still finds lib/
 #
-LIB_PATH="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/common.sh"
-# shellcheck disable=SC1090
+LIB_PATH="$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/lib/common.sh"
+# shellcheck source=lib/common.sh
 source "$LIB_PATH" || {
     echo "Error: Failed to load $LIB_PATH" >&2
     exit 1
 }
+
 # Other globals
+BASE_IMAGE="docker.io/library/debian"
+DEBIAN_VERSION="latest"
+WINE_SOURCE="debian"
 CROSSOVER_PACKAGE=""
 SAVE_WORKING=false
 KEEP_OLD=false
 WITH_FIREFOX=false
 EXTRA_SCRIPT=""
 WORKING_NAME=""
+COMMITTED=false
+
+# Primary key of "WineHQ packages <wine-devel@winehq.org>". The downloaded key file must hold this primary key and no
+# other, or the build stops before apt trusts it.
+WINEHQ_KEY_FINGERPRINT="D43F640145369C51D786DDEA76F1A20FF987672F"
 
 #
 # Helper functions
@@ -54,54 +63,50 @@ display_help() {
     echo "  -w, --wine-source     Wine source <debian | winehq | crossover>. [default: $WINE_SOURCE]"
     echo "  -v, --debian-version  Debian version <latest | trixie | bookworm>. [default: $DEBIAN_VERSION]"
     echo "      --crossover-pkg   Path to Crossover DEB package (required when wine-source=crossover)."
-    echo "  -d, --dir             Volume to contain the home directory. [default: $HOME_VOLUME]"
-    echo "  -e, --extra           Optional script for your customization."
+    echo "  -e, --extra           Optional script for your customization; given the working container's name."
     echo "  -f, --firefox         Install Firefox. [default: $WITH_FIREFOX]"
     echo "  -h, --help            Display this message."
-    echo "  -k, --keep            Keep previous images instead of deleting them. [default is delete (not keep)]"
-    echo "  -n, --name            Image name. [default: $IMAGE_NAME]"
-    echo "  -p, --preserve        Once the image is complete, preserve the working layers. [default: $SAVE_WORKING]"
+    echo "  -k, --keep            Keep the previous image (untagged) instead of deleting it. [default: $KEEP_OLD]"
+    echo "  -n, --name            Image name; lowercase. [default: $IMAGE_NAME]"
+    echo "  -p, --preserve        Once the image is complete, preserve the working container. [default: $SAVE_WORKING]"
     display_help_footer
-}
-
-check_dependencies() {
-    local missing_deps=()
-    command -v podman >/dev/null 2>&1 || missing_deps+=("podman")
-    command -v buildah >/dev/null 2>&1 || missing_deps+=("buildah")
-
-    if [ ${#missing_deps[@]} -gt 0 ]; then
-        echo "Error: dependencies missing: ${missing_deps[*]}" >&2
-        exit 1
-    fi
 }
 
 validate_extra_script() {
     local script_path="$1"
 
-    if [ ! -f "$script_path" ]; then
-        echo "Error: Extra script not found: $script_path" >&2
-        return 1
-    fi
+    [ -f "$script_path" ] || die "extra script not found: $script_path"
+    [ -r "$script_path" ] || die "extra script is not readable: $script_path"
+    [ -x "$script_path" ] || die "extra script is not executable: $script_path"
 
-    if [ ! -r "$script_path" ]; then
-        echo "Error: Extra script is not readable: $script_path" >&2
-        return 1
+    if [ -n "$(find "$script_path" -maxdepth 0 -perm /022)" ]; then
+        warn "extra script is writable by group or others, so they can change what runs in your build: $script_path"
     fi
-
-    if [ ! -x "$script_path" ]; then
-        echo "Error: Extra script is not executable: $script_path" >&2
-        return 1
-    fi
-
-    if [ -w "$script_path" ] && [ "$(stat -c '%a' "$script_path" 2>/dev/null | cut -c3)" -gt 0 ]; then
-        echo "Warning: Extra script is writable by others, this may be a security risk: $script_path" >&2
-    fi
-
     if ! head -1 "$script_path" | grep -q '^#!'; then
-        echo "Warning: Extra script lacks a shebang line: $script_path" >&2
+        warn "extra script lacks a shebang line: $script_path"
     fi
+}
 
-    return 0
+validate_crossover_package() {
+    local package="$1"
+
+    [ -f "$package" ] || die "Crossover package file not found: $package"
+    [[ "$package" =~ \.(deb|DEB)$ ]] || die "Crossover package must be a DEB file: $package"
+}
+
+# apt_get WORKING_NAME ARGS...: run apt-get in the working container, never stopping for a debconf prompt
+apt_get() {
+    local working_name="$1"
+    shift
+    buildah run --env DEBIAN_FRONTEND=noninteractive "$working_name" -- apt-get "$@"
+}
+
+# Bring the base image's packages up to date. The tag on Docker Hub can lag behind Debian's security archive.
+update_base() {
+    local working_name="$1"
+    echo "* Updating base image packages..."
+    apt_get "$working_name" update
+    apt_get "$working_name" -y upgrade
 }
 
 # Mesa's OpenGL, EGL and Vulkan drivers; without them Wine renders on the CPU and /dev/dri goes unused.
@@ -116,111 +121,96 @@ install_mesa() {
         done
     done
     echo "* Installing Mesa for $*..."
-    buildah run "$working_name" -- apt install -y --no-install-recommends "${packages[@]}"
+    apt_get "$working_name" install -y --no-install-recommends "${packages[@]}"
 }
 
 install_wine_debian() {
     local working_name="$1"
     echo "* Installing Wine from Debian repositories..."
 
-    buildah run "$working_name" -- dpkg --add-architecture i386
-    buildah run "$working_name" -- apt update
-    # wine32:i386 is what runs 32-bit Windows programs; without it the i386 architecture added above does nothing
-    buildah run "$working_name" -- apt install -y --no-install-recommends wine wine64 wine32:i386
+    # wine32:i386 is what runs 32-bit Windows programs; without it the i386 architecture does nothing
+    apt_get "$working_name" install -y --no-install-recommends wine wine64 wine32:i386
     install_mesa "$working_name" amd64 i386
-
-    buildah run "$working_name" -- apt clean || {
-        echo "Warning: Failed to clean apt cache" >&2
-    }
 }
 
 install_wine_winehq() {
     local working_name="$1"
     echo "* Installing Wine from WineHQ repository..."
 
-    buildah run "$working_name" -- dpkg --add-architecture i386
-    buildah run "$working_name" -- apt update
-    buildah run "$working_name" -- apt install -y --no-install-recommends \
-        wget \
-        ca-certificates \
-        gnupg
+    # ca-certificates stays: apt needs it for the https repository. wget and gpg only fetch and check the key.
+    apt_get "$working_name" install -y --no-install-recommends wget ca-certificates gpg
 
-    # Trust the downloaded key only if its primary fingerprint is the one pinned in WINEHQ_KEY_FINGERPRINT
-    buildah run "$working_name" -- bash -c "
-        set -euo pipefail
-        wget -qO /tmp/winehq.key https://dl.winehq.org/wine-builds/winehq.key
-        actual=\$(gpg --show-keys --with-colons /tmp/winehq.key | awk -F: '\$1 == \"fpr\" { print \$10; exit }')
-        if [ \"\$actual\" != \"$WINEHQ_KEY_FINGERPRINT\" ]; then
-            echo \"Error: WineHQ key fingerprint \$actual does not match $WINEHQ_KEY_FINGERPRINT\" >&2
-            exit 1
-        fi
-        gpg --dearmor -o /usr/share/keyrings/winehq-archive-keyring.gpg /tmp/winehq.key
-        chmod 644 /usr/share/keyrings/winehq-archive-keyring.gpg
-        rm -f /tmp/winehq.key
-    "
+    # Trust the key only if the file holds exactly one primary key and it has the pinned fingerprint. Checking only the
+    # first key would let a file with an extra key appended through, and apt would trust that key too.
     # shellcheck disable=SC2016
     buildah run "$working_name" -- bash -c '
-        DEBIAN_VERSION=$(grep VERSION_CODENAME /etc/os-release | cut -d= -f2)
-        echo "deb [signed-by=/usr/share/keyrings/winehq-archive-keyring.gpg] https://dl.winehq.org/wine-builds/debian/ $DEBIAN_VERSION main" > /etc/apt/sources.list.d/winehq.list
-    '
+        set -euo pipefail
+        pinned="$1"
+        GNUPGHOME=$(mktemp -d)
+        export GNUPGHOME
+        wget -qO "$GNUPGHOME/winehq.key" https://dl.winehq.org/wine-builds/winehq.key
+        mapfile -t primaries < <(gpg --show-keys --with-colons "$GNUPGHOME/winehq.key" |
+            awk -F: '\''$1 == "pub" { primary = 1; next } $1 == "fpr" && primary { print $10; primary = 0 }'\'')
+        if [ "${#primaries[@]}" -ne 1 ] || [ "${primaries[0]}" != "$pinned" ]; then
+            echo "Error: WineHQ key file holds primary key(s) [${primaries[*]}], expected only $pinned" >&2
+            exit 1
+        fi
+        install -d -m 755 /etc/apt/keyrings
+        install -m 644 "$GNUPGHOME/winehq.key" /etc/apt/keyrings/winehq-archive.asc
+        rm -rf "$GNUPGHOME"
 
-    buildah run "$working_name" -- apt update
-    buildah run "$working_name" -- apt install -y --install-recommends winehq-stable
+        . /etc/os-release
+        cat >/etc/apt/sources.list.d/winehq.sources <<EOF
+Types: deb
+URIs: https://dl.winehq.org/wine-builds/debian
+Suites: $VERSION_CODENAME
+Components: main
+Architectures: amd64 i386
+Signed-By: /etc/apt/keyrings/winehq-archive.asc
+EOF
+    ' bash "$WINEHQ_KEY_FINGERPRINT"
+    apt_get "$working_name" purge -y --auto-remove wget gpg
+
+    apt_get "$working_name" update
+    # WineHQ's own instructions install with recommends
+    apt_get "$working_name" install -y --install-recommends winehq-stable
     install_mesa "$working_name" amd64 i386
-
-    buildah run "$working_name" -- apt clean || {
-        echo "Warning: Failed to clean apt cache" >&2
-    }
 }
 
 install_crossover() {
     local working_name="$1"
-    if [ ! -f "$CROSSOVER_PACKAGE" ]; then
-        echo "Error: Crossover package file not found: $CROSSOVER_PACKAGE" >&2
-        return 1
-    fi
-
-    if [[ ! "$CROSSOVER_PACKAGE" =~ \.(deb|DEB)$ ]]; then
-        echo "Error: Crossover package must be a DEB file for Debian-based containers: $CROSSOVER_PACKAGE" >&2
-        return 1
-    fi
-
-    echo "* Installing Crossover..."
     local crossover_file crossover_dir
     crossover_file=$(basename "$CROSSOVER_PACKAGE")
     crossover_dir=$(dirname "$CROSSOVER_PACKAGE")
 
+    echo "* Installing Crossover..."
     buildah copy "$working_name" "$CROSSOVER_PACKAGE" /tmp/
-    buildah run "$working_name" -- apt update
-    buildah run "$working_name" -- apt install -y "/tmp/$crossover_file"
+    apt_get "$working_name" install -y "/tmp/$crossover_file"
     install_mesa "$working_name" amd64
 
-    if [ -f "$crossover_dir/license.txt" ]; then
-        buildah copy "$working_name" "$crossover_dir/license.txt" /opt/cxoffice/etc/ || {
-            echo "Warning: Failed to copy license.txt" >&2
-        }
-    fi
-    if [ -f "$crossover_dir/license.sig" ]; then
-        buildah copy "$working_name" "$crossover_dir/license.sig" /opt/cxoffice/etc/ || {
-            echo "Warning: Failed to copy license.sig" >&2
-        }
-    fi
+    local license
+    for license in license.txt license.sig; do
+        if [ -f "$crossover_dir/$license" ]; then
+            buildah copy "$working_name" "$crossover_dir/$license" /opt/cxoffice/etc/ || warn "failed to copy $license"
+        fi
+    done
 
-    buildah run "$working_name" -- rm -f "/tmp/$crossover_file" || {
-        echo "Warning: Failed to cleanup temporary Crossover file" >&2
-    }
+    buildah run "$working_name" -- rm -f "/tmp/$crossover_file"
 }
 
 install_firefox() {
     local working_name="$1"
-    if [ "$WITH_FIREFOX" = true ]; then
-        echo "* Installing Firefox..."
-        buildah run "$working_name" -- apt install -y firefox-esr
-    fi
+    echo "* Installing Firefox..."
+    apt_get "$working_name" install -y firefox-esr
 }
 
 build_container() {
     local working_name="$1"
+
+    if [ "$WINE_SOURCE" != crossover ]; then
+        buildah run "$working_name" -- dpkg --add-architecture i386
+    fi
+    update_base "$working_name"
 
     case "$WINE_SOURCE" in
     crossover)
@@ -232,74 +222,70 @@ build_container() {
     winehq)
         install_wine_winehq "$working_name"
         ;;
-    *)
-        echo "Error: Unknown wine source: $WINE_SOURCE" >&2
-        return 1
-        ;;
     esac
 
-    install_firefox "$working_name"
+    if [ "$WITH_FIREFOX" = true ]; then
+        install_firefox "$working_name"
+    fi
+}
+
+# Runs after the extra script, so that the script can still install packages without its own apt-get update
+finish_container() {
+    local working_name="$1"
+    echo "* Finishing the image..."
+    # The Debian image already deletes downloaded .deb files after each install; the package lists are what remain
+    buildah run "$working_name" -- sh -c 'rm -rf /var/lib/apt/lists/*'
+    # C.UTF-8 ships with libc; without a UTF-8 locale Wine cannot handle non-ASCII file names
+    buildah config \
+        --env LANG=C.UTF-8 \
+        --label org.opencontainers.image.source=https://github.com/tonywalker1/wine-container \
+        --label org.opencontainers.image.base.name="$BASE_IMAGE" \
+        --label io.github.tonywalker1.wine-container.wine-source="$WINE_SOURCE" \
+        "$working_name"
+}
+
+# shellcheck disable=SC2317  # invoked by the EXIT trap
+cleanup() {
+    if [ "$COMMITTED" = false ] && [ -n "$WORKING_NAME" ]; then
+        echo "* Removing working container $WORKING_NAME after failure" >&2
+        buildah rm "$WORKING_NAME" >/dev/null 2>&1 || warn "failed to remove working container $WORKING_NAME"
+    fi
 }
 
 #
 # Check dependencies and handle the command line
 #
-check_dependencies
+check_dependencies podman buildah
 while [ $# -gt 0 ]; do
     case $1 in
     -w | --wine-source)
-        if [ -z "${2:-}" ] || [[ "${2:-}" =~ ^- ]]; then
-            echo "Error: --wine-source requires an argument" >&2
-            exit 1
-        fi
+        require_argument "$1" "${2:-}"
         case "$2" in
-        debian | winehq | crossover)
-            WINE_SOURCE="$2"
-            ;;
-        *)
-            echo "Error: Invalid wine source '$2'. Valid options: debian, winehq, crossover" >&2
-            exit 1
-            ;;
+        debian | winehq | crossover) WINE_SOURCE="$2" ;;
+        *) die "invalid wine source '$2'. Valid options: debian, winehq, crossover" ;;
         esac
         shift 2
         ;;
     -v | --debian-version)
-        if [ -z "${2:-}" ] || [[ "${2:-}" =~ ^- ]]; then
-            echo "Error: --debian-version requires an argument" >&2
-            exit 1
-        fi
+        require_argument "$1" "${2:-}"
         case "$2" in
-        latest | trixie | bookworm)
-            DEBIAN_VERSION="$2"
-            ;;
-        *)
-            echo "Error: Invalid debian version '$2'. Valid options: latest, trixie, bookworm" >&2
-            exit 1
-            ;;
+        latest | trixie | bookworm) DEBIAN_VERSION="$2" ;;
+        *) die "invalid debian version '$2'. Valid options: latest, trixie, bookworm" ;;
         esac
         shift 2
         ;;
     --crossover-pkg | --crossover-package)
-        if [ -z "${2:-}" ] || [[ "${2:-}" =~ ^- ]]; then
-            echo "Error: --crossover-pkg requires a file path argument" >&2
-            exit 1
-        fi
+        require_argument "$1" "${2:-}"
         CROSSOVER_PACKAGE="$2"
         shift 2
         ;;
     -d | --dir)
-        if [ -z "${2:-}" ] || [[ "${2:-}" =~ ^- ]]; then
-            echo "Error: --dir requires a volume name argument" >&2
-            exit 1
-        fi
-        HOME_VOLUME="$2"
+        require_argument "$1" "${2:-}"
+        warn "$1 is deprecated and ignored: run_wine_container creates the volume when it first needs it"
         shift 2
         ;;
     -e | --extra)
-        if [ -z "${2:-}" ] || [[ "${2:-}" =~ ^- ]]; then
-            echo "Error: --extra requires a script path argument" >&2
-            exit 1
-        fi
+        require_argument "$1" "${2:-}"
         EXTRA_SCRIPT="$2"
         shift 2
         ;;
@@ -316,10 +302,7 @@ while [ $# -gt 0 ]; do
         shift
         ;;
     -n | --name)
-        if [ -z "${2:-}" ] || [[ "${2:-}" =~ ^- ]]; then
-            echo "Error: --name requires an image name argument" >&2
-            exit 1
-        fi
+        require_argument "$1" "${2:-}"
         IMAGE_NAME="$2"
         shift 2
         ;;
@@ -327,25 +310,32 @@ while [ $# -gt 0 ]; do
         SAVE_WORKING=true
         shift
         ;;
+    --base | --crossover)
+        die "$1 was removed in v2; see the Migration Guide in the README"
+        ;;
     *)
-        echo "Warning: Unknown argument '$1' ignored" >&2
-        shift
+        reject_argument "$1"
         ;;
     esac
 done
 
-if [ "$WINE_SOURCE" = "crossover" ] && [ -z "$CROSSOVER_PACKAGE" ]; then
-    echo "Error: --wine-source crossover requires --crossover-pkg to specify the package path" >&2
-    exit 1
+# Validate everything before pulling anything, so that a mistake costs seconds rather than a full build
+if [ "$WINE_SOURCE" = crossover ]; then
+    [ -n "$CROSSOVER_PACKAGE" ] || die "--wine-source crossover requires --crossover-pkg to specify the package path"
+    validate_crossover_package "$CROSSOVER_PACKAGE"
+elif [ -n "$CROSSOVER_PACKAGE" ]; then
+    die "--crossover-pkg can only be used with --wine-source crossover"
 fi
 
-if [ -n "$CROSSOVER_PACKAGE" ] && [ "$WINE_SOURCE" != "crossover" ]; then
-    echo "Error: --crossover-pkg can only be used with --wine-source crossover" >&2
-    exit 1
+# Image references must be lowercase; buildah would otherwise reject the name only at commit, after the whole build
+if [[ ! "$IMAGE_NAME" =~ ^[a-z0-9]+([._-][a-z0-9]+)*$ ]]; then
+    die "invalid image name '$IMAGE_NAME': use lowercase letters, digits, and . _ - between them"
 fi
 
 if [ -n "$EXTRA_SCRIPT" ]; then
     validate_extra_script "$EXTRA_SCRIPT"
+    # An absolute path, so that a name without a slash runs this file rather than a command found on PATH
+    EXTRA_SCRIPT=$(readlink -f -- "$EXTRA_SCRIPT")
 fi
 
 BASE_IMAGE="${BASE_IMAGE}:${DEBIAN_VERSION}"
@@ -354,60 +344,47 @@ echo "Using base image: $BASE_IMAGE"
 echo "Wine source: $WINE_SOURCE"
 
 #
-# Initialize the image
+# Initialize the image. --pull=newer replaces a cached base image when the registry has a newer one.
 #
 echo "Creating $IMAGE_NAME..."
-WORKING_NAME=$(buildah from "$BASE_IMAGE")
-
-# shellcheck disable=SC2317
-cleanup() {
-    local exit_code=$?
-    if [ -n "$WORKING_NAME" ]; then
-        if buildah containers -q 2>/dev/null | grep -q "^$WORKING_NAME$"; then
-            echo "* Cleaning up working container: $WORKING_NAME" >&2
-            if ! buildah rm "$WORKING_NAME" >/dev/null 2>&1; then
-                echo "Warning: Failed to remove working container $WORKING_NAME" >&2
-            fi
-        fi
-    fi
-    exit "$exit_code"
-}
-trap cleanup EXIT ERR
+trap cleanup EXIT
+WORKING_NAME=$(buildah from --pull=newer "$BASE_IMAGE")
 
 #
 # Build the image
 #
-ensure_volume_exists "$HOME_VOLUME"
 build_container "$WORKING_NAME"
 
 if [ -n "$EXTRA_SCRIPT" ]; then
     echo "*** Custom configuration: $EXTRA_SCRIPT..."
-    if ! "$EXTRA_SCRIPT" "$WORKING_NAME"; then
-        echo "Error: Custom script failed with exit code $?" >&2
-        exit 1
-    fi
+    "$EXTRA_SCRIPT" "$WORKING_NAME" || die "custom script failed with exit code $?"
 fi
 
+finish_container "$WORKING_NAME"
+
 #
-# Commit the image
+# Commit the image. Committing moves the name to the new image, so the old one is removed only afterwards: a failed
+# build leaves the previous image in place, and an old image still in use by a container merely stays behind.
 #
-if podman image exists "$IMAGE_NAME"; then
-    if [ "$KEEP_OLD" = false ]; then
-        echo "* Removing previous image..."
-        podman rmi "$IMAGE_NAME"
-    fi
+OLD_IMAGE_ID=""
+if [ "$KEEP_OLD" = false ]; then
+    OLD_IMAGE_ID=$(podman image inspect --format '{{.Id}}' "$IMAGE_NAME" 2>/dev/null || true)
 fi
-buildah commit "$WORKING_NAME" "$IMAGE_NAME"
 
-# cleanup no longer needed/possible
-trap - EXIT ERR
-
+COMMIT_OPTS=()
 if [ "$SAVE_WORKING" = false ]; then
-    echo "* Removing working image..."
-    buildah rm "$WORKING_NAME" || {
-        echo "Warning: Failed to remove working container $WORKING_NAME" >&2
-    }
+    COMMIT_OPTS+=(--rm)
+fi
+buildah commit "${COMMIT_OPTS[@]}" "$WORKING_NAME" "$IMAGE_NAME"
+COMMITTED=true
+
+if [ -n "$OLD_IMAGE_ID" ]; then
+    echo "* Removing previous image..."
+    podman rmi "$OLD_IMAGE_ID" >/dev/null ||
+        warn "could not remove previous image $OLD_IMAGE_ID, perhaps in use; 'podman image prune' removes it later"
 fi
 
+if [ "$SAVE_WORKING" = true ]; then
+    echo "Working container preserved: $WORKING_NAME"
+fi
 echo "Successfully built container image: $IMAGE_NAME"
-exit 0

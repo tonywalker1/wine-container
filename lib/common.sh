@@ -1,7 +1,7 @@
 #
 # MIT License
 #
-# Copyright (c) 2021-2025 Tony Walker
+# Copyright (c) 2021-2026 Tony Walker
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
@@ -21,44 +21,61 @@
 # OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 # SOFTWARE.
 #
+# shellcheck shell=bash
+#
+# Sourced by build_wine_container and run_wine_container. Only what both scripts must agree on lives here.
+#
 
-# Global defaults
-BASE_IMAGE="docker.io/library/debian"
-DEBIAN_VERSION="latest"
-WINE_SOURCE="debian"
+# Defaults the two scripts must share, so that a plain build followed by a plain run finds the same image and volume
+# shellcheck disable=SC2034
 IMAGE_NAME="wine_container"
+# shellcheck disable=SC2034
 HOME_VOLUME="wine_volume"
-COMMAND_LINE="/bin/bash"
 
-# Primary key of "WineHQ packages <wine-devel@winehq.org>", checked before the key is trusted
-WINEHQ_KEY_FINGERPRINT="D43F640145369C51D786DDEA76F1A20FF987672F"
+die() {
+    echo "Error: $*" >&2
+    exit 1
+}
+
+warn() {
+    echo "Warning: $*" >&2
+}
 
 display_help_footer() {
     echo ""
     echo "For more information, see: https://github.com/tonywalker1/wine-container"
 }
 
-set_volume_permissions() {
-    local volume_name="$1"
-    local volume_path
-    volume_path=$(podman volume inspect "$volume_name" --format '{{.Mountpoint}}' 2>/dev/null)
-    if [ -n "$volume_path" ] && [ -d "$volume_path" ]; then
-        if ! chmod u+rwx "$volume_path" 2>/dev/null; then
-            echo "Warning: Failed to set permissions on $volume_path (this may be expected on some systems)" >&2
-        fi
-    else
-        echo "Warning: Could not determine or access volume path for $volume_name" >&2
+# check_dependencies COMMAND...: exit unless every COMMAND is on PATH
+check_dependencies() {
+    local missing=() command
+    for command in "$@"; do
+        command -v "$command" >/dev/null 2>&1 || missing+=("$command")
+    done
+    if [ ${#missing[@]} -gt 0 ]; then
+        die "dependencies missing: ${missing[*]}"
     fi
+}
+
+# require_argument OPTION VALUE: exit unless OPTION was given a value
+require_argument() {
+    if [ -z "${2:-}" ] || [[ "$2" == -* ]]; then
+        die "$1 requires an argument"
+    fi
+}
+
+# reject_argument ARGUMENT: exit with a message that names the unrecognized ARGUMENT
+reject_argument() {
+    if [[ "$1" == -* ]]; then
+        die "unknown option '$1'; see --help"
+    fi
+    die "unexpected argument '$1'; see --help"
 }
 
 ensure_volume_exists() {
     local volume_name="$1"
-    if ! podman volume exists "$volume_name" 2>/dev/null; then
+    if ! podman volume exists "$volume_name"; then
         echo "* Creating volume $volume_name..."
-        podman volume create "$volume_name" || {
-            echo "Error: Failed to create volume $volume_name" >&2
-            return 1
-        }
-        set_volume_permissions "$volume_name"
+        podman volume create "$volume_name" >/dev/null || die "failed to create volume $volume_name"
     fi
 }
