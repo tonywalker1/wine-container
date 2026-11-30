@@ -34,8 +34,6 @@ source "$LIB_PATH" || {
     echo "Error: Failed to load $LIB_PATH" >&2
     exit 1
 }
-BASE_IMAGE="${BASE_IMAGE}:${DEBIAN_VERSION}"
-
 # Other globals
 CROSSOVER_PACKAGE=""
 SAVE_WORKING=false
@@ -54,7 +52,7 @@ display_help() {
     echo ""
     echo "Options:"
     echo "  -w, --wine-source     Wine source <debian | winehq | crossover>. [default: $WINE_SOURCE]"
-    echo "  -v, --debian-version  Debian version <latest | bookworm | bullseye | buster>. [default: $DEBIAN_VERSION]"
+    echo "  -v, --debian-version  Debian version <latest | trixie | bookworm>. [default: $DEBIAN_VERSION]"
     echo "      --crossover-pkg   Path to Crossover DEB package (required when wine-source=crossover)."
     echo "  -d, --dir             Volume to contain the home directory. [default: $HOME_VOLUME]"
     echo "  -e, --extra           Optional script for your customization."
@@ -106,13 +104,30 @@ validate_extra_script() {
     return 0
 }
 
+# Mesa's OpenGL, EGL and Vulkan drivers; without them Wine renders on the CPU and /dev/dri goes unused.
+# Arguments after the first are the architectures to install for, e.g. amd64 i386.
+install_mesa() {
+    local working_name="$1"
+    shift
+    local packages=() arch package
+    for arch in "$@"; do
+        for package in libgl1 libglx-mesa0 libegl1 libegl-mesa0 libgl1-mesa-dri libvulkan1 mesa-vulkan-drivers; do
+            packages+=("$package:$arch")
+        done
+    done
+    echo "* Installing Mesa for $*..."
+    buildah run "$working_name" -- apt install -y --no-install-recommends "${packages[@]}"
+}
+
 install_wine_debian() {
     local working_name="$1"
     echo "* Installing Wine from Debian repositories..."
 
     buildah run "$working_name" -- dpkg --add-architecture i386
     buildah run "$working_name" -- apt update
-    buildah run "$working_name" -- apt install -y --no-install-recommends wine
+    # wine32:i386 is what runs 32-bit Windows programs; without it the i386 architecture added above does nothing
+    buildah run "$working_name" -- apt install -y --no-install-recommends wine wine64 wine32:i386
+    install_mesa "$working_name" amd64 i386
 
     buildah run "$working_name" -- apt clean || {
         echo "Warning: Failed to clean apt cache" >&2
@@ -130,11 +145,18 @@ install_wine_winehq() {
         ca-certificates \
         gnupg
 
-    # See WineHQ...
+    # Trust the downloaded key only if its primary fingerprint is the one pinned in WINEHQ_KEY_FINGERPRINT
     buildah run "$working_name" -- bash -c "
-        wget -qO- https://dl.winehq.org/wine-builds/winehq.key | \
-        gpg --dearmor -o /usr/share/keyrings/winehq-archive-keyring.gpg && \
+        set -euo pipefail
+        wget -qO /tmp/winehq.key https://dl.winehq.org/wine-builds/winehq.key
+        actual=\$(gpg --show-keys --with-colons /tmp/winehq.key | awk -F: '\$1 == \"fpr\" { print \$10; exit }')
+        if [ \"\$actual\" != \"$WINEHQ_KEY_FINGERPRINT\" ]; then
+            echo \"Error: WineHQ key fingerprint \$actual does not match $WINEHQ_KEY_FINGERPRINT\" >&2
+            exit 1
+        fi
+        gpg --dearmor -o /usr/share/keyrings/winehq-archive-keyring.gpg /tmp/winehq.key
         chmod 644 /usr/share/keyrings/winehq-archive-keyring.gpg
+        rm -f /tmp/winehq.key
     "
     # shellcheck disable=SC2016
     buildah run "$working_name" -- bash -c '
@@ -144,6 +166,7 @@ install_wine_winehq() {
 
     buildah run "$working_name" -- apt update
     buildah run "$working_name" -- apt install -y --install-recommends winehq-stable
+    install_mesa "$working_name" amd64 i386
 
     buildah run "$working_name" -- apt clean || {
         echo "Warning: Failed to clean apt cache" >&2
@@ -168,7 +191,9 @@ install_crossover() {
     crossover_dir=$(dirname "$CROSSOVER_PACKAGE")
 
     buildah copy "$working_name" "$CROSSOVER_PACKAGE" /tmp/
+    buildah run "$working_name" -- apt update
     buildah run "$working_name" -- apt install -y "/tmp/$crossover_file"
+    install_mesa "$working_name" amd64
 
     if [ -f "$crossover_dir/license.txt" ]; then
         buildah copy "$working_name" "$crossover_dir/license.txt" /opt/cxoffice/etc/ || {
@@ -244,12 +269,11 @@ while [ $# -gt 0 ]; do
             exit 1
         fi
         case "$2" in
-        latest | bookworm | bullseye | buster)
+        latest | trixie | bookworm)
             DEBIAN_VERSION="$2"
-            BASE_IMAGE="${BASE_IMAGE}:${DEBIAN_VERSION}"
             ;;
         *)
-            echo "Error: Invalid debian version '$2'. Valid options: latest, bookworm, bullseye, buster" >&2
+            echo "Error: Invalid debian version '$2'. Valid options: latest, trixie, bookworm" >&2
             exit 1
             ;;
         esac
@@ -323,6 +347,8 @@ fi
 if [ -n "$EXTRA_SCRIPT" ]; then
     validate_extra_script "$EXTRA_SCRIPT"
 fi
+
+BASE_IMAGE="${BASE_IMAGE}:${DEBIAN_VERSION}"
 
 echo "Using base image: $BASE_IMAGE"
 echo "Wine source: $WINE_SOURCE"
