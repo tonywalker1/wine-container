@@ -272,6 +272,15 @@ if [ -t 0 ] && [ -t 1 ]; then
     PODMAN_OPTS+=(--interactive --tty)
 fi
 
+# wineserver keeps the registry in memory and writes it to the prefix periodically and when it exits, a few seconds
+# after the last Windows program does. The container ends when its first process does, and podman kills whatever is
+# left, so without this wait every registry change since the last periodic save is lost: a prefix created by a bare
+# `wineboot` had no .reg files at all. It waits for every wineserver in the container rather than calling
+# `wineserver -w`, which only knows one prefix and whose path differs between Debian, WineHQ and CrossOver. The
+# command's exit status is passed through.
+# shellcheck disable=SC2016 # expanded by the container's bash, not this one
+WAIT_FOR_WINESERVER='"$@"; rc=$?; while grep -qsx wineserver /proc/[0-9]*/comm; do sleep 0.2; done; exit $rc'
+
 #
 # Run the container. exec, so that signals sent to this script (e.g. by a desktop launcher) reach podman.
 #
@@ -281,4 +290,4 @@ exec podman run \
     --tz=local \
     "${PODMAN_OPTS[@]}" \
     "$IMAGE_NAME" \
-    "${COMMAND[@]}"
+    bash -c "$WAIT_FOR_WINESERVER" run_wine_container "${COMMAND[@]}"

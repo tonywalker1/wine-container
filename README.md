@@ -143,6 +143,11 @@ subordinate UID, leaving a directory you can remove only through `podman unshare
 On first use of a new prefix, Wine offers to download Wine Mono and Wine Gecko, which some apps need for .NET and
 HTML. That requires network access.
 
+When the command exits, the container waits for Wine's server to exit too, because that is when it writes the
+registry to the prefix; ending the container sooner loses every registry change since its last periodic save. The
+server exits a few seconds after the last Windows program does, so a program that leaves something running in the
+background keeps the container alive until that ends as well.
+
 ### CrossOver
 
 CrossOver keeps its bottles in `~/.cxoffice`, so they too live in the home volume. Start CrossOver's own interface, or
