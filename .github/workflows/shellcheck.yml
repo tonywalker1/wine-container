@@ -1,0 +1,16 @@
+name: shellcheck
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  shellcheck:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - name: Run shellcheck
+        run: shellcheck -x build_wine_container run_wine_container lib/common.sh extra_script_example.sh
