@@ -2,7 +2,7 @@
 #
 # MIT License
 #
-# Copyright (c) 2021 Tony Walker
+# Copyright (c) 2021-2026 Tony Walker
 #
 # Permission is hereby granted, free of charge, to any person obtaining a copy
 # of this software and associated documentation files (the "Software"), to deal
@@ -24,19 +24,27 @@
 #
 
 #
-# The working container is passed as the first argument (i.e., $1)
+# An example for build_wine_container --extra. It runs on the host, as you, after Wine is installed and before the
+# image is committed. The working container's name is the first argument; act on it with buildah. Package lists are
+# still present, so apt-get install works without an apt-get update.
 #
+# Copy it into extra/ (ignored by git) and adapt it there:
+#   build_wine_container -e extra/my_app.sh -n my-app
+#
+set -eu
+
 WORKING_NAME="$1"
 
+echo "*** Customizing $WORKING_NAME"
 
-echo "***"
-echo "*** Hello $WORKING_NAME!"
-echo "***"
+# Install packages without debconf prompts, e.g. fonts many old apps expect (the base image enables only main):
+# buildah run --env DEBIAN_FRONTEND=noninteractive "$WORKING_NAME" -- \
+#     apt-get install -y --no-install-recommends fonts-liberation fonts-dejavu-core
 
-# some example commands...
-# buildah info
-# buildah run "$WORKING_NAME" -- dnf install -y ...
+# Copy files from the host into the image:
+# buildah copy "$WORKING_NAME" ./my_app.reg /opt/my_app/
 
-echo "***"
+# Set image configuration, e.g. silence Wine's debug output:
+# buildah config --env WINEDEBUG=-all "$WORKING_NAME"
+
 echo "*** Custom configuration done."
-echo "***"
