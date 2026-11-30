@@ -23,7 +23,8 @@ Thank you for your interest in contributing to wine-container! This project welc
 1. **Fork the repository** and create your branch from `main`
 2. **Make your changes** following these guidelines:
     - Keep changes focused and atomic
-    - Follow the existing code style
+    - Follow the existing code style: four-space indentation, lines wrapped at 120 characters
+    - Keep `shellcheck` clean
     - Test your changes with different Wine sources (debian, winehq, crossover)
     - Update documentation if needed
 3. **Add yourself to CONTRIBUTORS.md** as part of your pull request
@@ -38,11 +39,16 @@ Thank you for your interest in contributing to wine-container! This project welc
 git clone https://github.com/tonywalker1/wine-container.git
 cd wine-container
 
-# Test the build process
-./build_wine_container --help
-./run_wine_container --help
+# Lint; CI runs the same check on every push and pull request
+shellcheck -x build_wine_container run_wine_container lib/common.sh extra_script_example.sh
 
-# Make your changes and test
-./build_wine_container -d TestVolume -n TestContainer
-./run_wine_container -d TestVolume -n TestContainer -r "winecfg"
+# Build and run a test image (image names must be lowercase)
+./build_wine_container -n wine-test
+./run_wine_container -d wine-test-home -n wine-test -- winecfg
+
+# Clean up
+podman rmi wine-test
+podman volume rm wine-test-home
 ```
+
+Run `shellcheck` from the repository root so that it can follow `source=lib/common.sh`.
