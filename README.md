@@ -17,12 +17,12 @@ This version introduces significant changes to simplify maintenance and reduce c
 
 - **Debian-only base images** (Fedora support removed)
 - **Wine source selection** instead of base OS selection (e.g., Debian vs WineHQ)
-- **Smaller container images** (~1.2GB vs ~4.2GB for Fedora)
+- **Smaller container images** (~2.6GB with 32-bit Wine and Mesa, vs ~4.2GB for Fedora)
 - **Simplified command-line interface**
 
 ### Rationale
 
-- **Image size**: Debian images are ~70% smaller than Fedora equivalents
+- **Image size**: Debian images are ~40% smaller than Fedora equivalents
 - **Consistency**: Single base OS reduces complexity and maintenance burden
 - **Wine versions**: WineHQ repository provides the latest Wine versions on a stable Debian base
 - **Performance**: Smaller images mean faster downloads and less storage usage
