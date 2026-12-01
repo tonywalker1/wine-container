@@ -158,6 +158,30 @@ else
     ensure_volume_exists "$HOME_VOLUME"
     PODMAN_OPTS+=(--mount "type=volume,source=$HOME_VOLUME,target=$CONTAINER_HOME")
 fi
+
+# One container per home. Each container has a private /tmp, where wineserver keeps its socket, so a second container
+# on the same home cannot find the first one's server and starts its own: two servers then write one registry, and
+# the last to exit overwrites the other's changes. The name is derived from the home (the canonical path, so a symlink
+# does not count as a different home), and podman refuses a second container under a name that is in use, so this
+# holds even for two launches at the same moment. The check below only turns podman's error into one that says why.
+if [[ "$HOME_VOLUME" == /* ]]; then
+    HOME_KEY="path:$(realpath -- "$HOME_VOLUME")"
+else
+    HOME_KEY="volume:$HOME_VOLUME"
+fi
+CONTAINER_NAME="wine-$(printf '%s' "$HOME_KEY" | sha256sum | cut -c1-12)"
+case "$(podman container inspect --format '{{.State.Running}}' "$CONTAINER_NAME" 2>/dev/null || true)" in
+true)
+    die "a container ($CONTAINER_NAME) is already running with home '$HOME_VOLUME'; a second would corrupt its" \
+        "registry. Run another program in that one instead: podman exec -it $CONTAINER_NAME wine PROGRAM"
+    ;;
+false)
+    # Left behind by a crash; --rm normally removes it on exit.
+    podman rm "$CONTAINER_NAME" >/dev/null
+    ;;
+esac
+PODMAN_OPTS+=(--name "$CONTAINER_NAME" --label "wine-container.home=$HOME_VOLUME")
+
 for mount in "${EXTRA_MOUNTS[@]}"; do
     PODMAN_OPTS+=(--volume "$mount")
 done

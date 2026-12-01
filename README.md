@@ -148,6 +148,22 @@ registry to the prefix; ending the container sooner loses every registry change 
 server exits a few seconds after the last Windows program does, so a program that leaves something running in the
 background keeps the container alive until that ends as well.
 
+### One Container per Home
+
+Only one container runs at a time for each home volume or directory. Wine shares one server between every program
+using a prefix, and finds it through a socket in `/tmp`, which is private to each container; a second container on the
+same home would start a second server, and the two would overwrite each other's registry changes. So a second
+`run_wine_container` with the same `-d` stops with an error naming the running container. To run another program
+alongside the first, run it in that container:
+
+```shell
+podman exec -it wine-0123456789ab wine "C:\\path\\to\\other.exe"
+```
+
+The name is `wine-` and twelve hex digits derived from the home, so it stays the same from run to run. The program
+runs with the options the first container was started with; its network, mounts and display cannot be changed from
+the second command line, which is why `run_wine_container` refuses rather than joining the running container itself.
+
 ### CrossOver
 
 CrossOver keeps its bottles in `~/.cxoffice`, so they too live in the home volume. Start CrossOver's own interface, or
@@ -197,7 +213,7 @@ It is off by default because the driver is new and widens the kernel interface t
 | The home volume or directory (`-d`)    | Mounted at `/home/wine`                                            |
 | Directories given with `-m`            | Use `:ro` for anything the app should not change                   |
 | The Wayland socket                     | When `WAYLAND_DISPLAY` is set                                      |
-| The PulseAudio socket (`pulse/native`) | Served by pipewire-pulse on PipeWire systems; `--no-audio` to omit |
+| The PulseAudio socket (`pulse/native`) | Playback and recording; `--no-audio` to omit (see below)           |
 | `/dev/dri`                             | GPU rendering                                                      |
 | `/dev/ntsync`                          | Only with `--ntsync`                                               |
 | The network, through pasta             | `--network MODE` to change, `--no-network` to omit                 |
@@ -211,6 +227,12 @@ Not shared, deliberately:
   older Wine (Debian 12's Wine 8.0, older CrossOver) or an app that fails under Wayland.
 * **PipeWire's native socket.** It exposes every audio and video node, microphones and screen-capture streams
   included.
+
+The PulseAudio socket is narrower than PipeWire's but is not playback-only. A PulseAudio client can list and record
+from every audio source: the microphones, and the monitor of each output, which carries whatever the desktop is
+playing. On a Debian 13 host with pipewire-pulse, a container given the socket listed both microphones and both
+output monitors, and `parec` recorded three seconds from a monitor: 529,200 bytes, exactly 44.1kHz stereo 16-bit.
+Pass `--no-audio` to any app that does not need sound.
 * **The rest of `$XDG_RUNTIME_DIR`.** The container gets a private, empty runtime directory holding only the sockets
   above; the host's holds keyring, SSH and GPG agent sockets.
 * **Input and USB devices** (`/dev/input`, hidraw, `/dev/bus/usb`). The compositor delivers keyboard and mouse input
