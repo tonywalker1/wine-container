@@ -363,8 +363,8 @@ file names.
 
 v2.0 dropped Fedora-based images in favor of Debian, choosing the Wine source instead of the base OS. With 32-bit
 Wine and Mesa, a Debian image is ~2.5GB with Debian's Wine and ~3.1GB with WineHQ's, against ~4.2GB for Fedora.
-If you need Fedora, use the [v1 branch](https://github.com/tonywalker1/wine-container/tree/v1), which receives
-critical bug fixes but no new features:
+If you need Fedora, use the [v1 tag](https://github.com/tonywalker1/wine-container/tree/v1), which marks the last
+commit of v1. v1 is retired and receives no fixes:
 
 ```shell
 git clone -b v1 https://github.com/tonywalker1/wine-container.git
