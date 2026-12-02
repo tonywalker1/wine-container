@@ -1,3 +1,5 @@
 # Contributors
 
-**Tony Walker** <tony.walker.iu@gmail.com> https://github.com/tonywalker1 
+**Tony Walker** <tony@tkwalker.us> https://github.com/tonywalker1
+
+**Claude** (Anthropic) <noreply@anthropic.com> https://claude.com/claude-code
